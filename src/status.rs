@@ -13,6 +13,14 @@ pub struct Status {
     pub text: String,
 }
 
+/// A status as the LLM suggests it, with a note shown only in the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub status: Status,
+    /// Explains the reference: never stored, never sent back to the LLM.
+    pub note: String,
+}
+
 impl Status {
     /// Parses an edited line: an optional leading `:emoji:` then the text.
     pub fn parse(line: &str) -> Self {

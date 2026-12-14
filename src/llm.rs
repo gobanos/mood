@@ -6,11 +6,20 @@ use serde_json::{Value, json};
 use tracing::{Span, debug, info};
 
 use crate::config::Config;
-use crate::status::Status;
+use crate::status::{Status, Suggestion};
 
 #[derive(Deserialize)]
 struct Suggestions {
-    suggestions: Vec<Status>,
+    suggestions: Vec<Raw>,
+}
+
+#[derive(Deserialize)]
+struct Raw {
+    emoji: String,
+    text: String,
+    /// Some models forget it: not worth failing the batch.
+    #[serde(default)]
+    note: String,
 }
 
 /// One call to an OpenAI-compatible `/chat/completions` endpoint.
@@ -26,7 +35,7 @@ pub fn suggest(
     n: usize,
     system: &str,
     user: &str,
-) -> Result<Vec<Status>> {
+) -> Result<Vec<Suggestion>> {
     let span = Span::current();
     span.record("n", n);
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
@@ -84,24 +93,33 @@ pub fn suggest(
     let content = message["content"]
         .as_str()
         .with_context(|| format!("no message in the LLM response: {text}"))?;
+    let suggestions = parse(content)?;
+    info!(
+        latency_ms,
+        prompt_tokens,
+        completion_tokens,
+        suggestions = suggestions.len(),
+        "LLM answered"
+    );
+    Ok(suggestions)
+}
+
+/// The message content: `{"suggestions":[...]}`, maybe in a ```json block.
+fn parse(content: &str) -> Result<Vec<Suggestion>> {
     let parsed: Suggestions = serde_json::from_str(strip_fences(content))
         .with_context(|| format!("LLM didn't return the expected JSON: {content}"))?;
     if parsed.suggestions.is_empty() {
         bail!("LLM returned no suggestion");
     }
-    info!(
-        latency_ms,
-        prompt_tokens,
-        completion_tokens,
-        suggestions = parsed.suggestions.len(),
-        "LLM answered"
-    );
     Ok(parsed
         .suggestions
         .into_iter()
-        .map(|s| Status {
-            emoji: normalize_emoji(&s.emoji),
-            text: s.text.trim().to_string(),
+        .map(|s| Suggestion {
+            status: Status {
+                emoji: normalize_emoji(&s.emoji),
+                text: s.text.trim().to_string(),
+            },
+            note: s.note.trim().to_string(),
         })
         .collect())
 }
@@ -141,5 +159,25 @@ fn normalize_emoji(emoji: &str) -> String {
         String::new()
     } else {
         format!(":{name}:")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_note() {
+        let parsed =
+            parse(r#"{"suggestions":[{"emoji":"zzz","text":" Nap ","note":" From Garfield "}]}"#)
+                .unwrap();
+        assert_eq!(parsed[0].status, Status::parse(":zzz: Nap"));
+        assert_eq!(parsed[0].note, "From Garfield");
+    }
+
+    #[test]
+    fn accepts_a_missing_note() {
+        let parsed = parse(r#"{"suggestions":[{"emoji":":zzz:","text":"Nap"}]}"#).unwrap();
+        assert_eq!(parsed[0].note, "");
     }
 }

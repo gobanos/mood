@@ -19,13 +19,17 @@ use crate::config::Config;
 use crate::emoji::Emojis;
 use crate::expiry::Expiry;
 use crate::history::Entry;
-use crate::status::{MAX_TEXT_CHARS, Status};
+use crate::status::{MAX_TEXT_CHARS, Status, Suggestion};
 use crate::{llm, prompt, slack, telemetry};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
 const ERROR: Color = Color::Red;
 const DIM: Color = Color::DarkGray;
+/// Faded from the theme's own text color: `DIM` is lighter than it on some themes.
+const NOTE: Style = Style::new()
+    .add_modifier(Modifier::DIM)
+    .add_modifier(Modifier::ITALIC);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TICK: Duration = Duration::from_millis(80);
 
@@ -48,7 +52,7 @@ pub enum Outcome {
     },
 }
 
-type Generated = (u64, Result<Vec<Status>, String>);
+type Generated = (u64, Result<Vec<Suggestion>, String>);
 
 pub fn run(app: &mut App, deps: &Deps) -> Result<Outcome> {
     // Dropped last: the logs print once the screen is back.
@@ -143,7 +147,7 @@ impl<'d, 'a> Session<'d, 'a> {
             let result = span.in_scope(|| llm::suggest(&config, &key, n, &system, &user));
             if let Ok(suggestions) = &result {
                 for s in suggestions {
-                    debug!(parent: &span, status = %s, "suggestion");
+                    debug!(parent: &span, status = %s.status, note = %s.note, "suggestion");
                 }
             }
             // The receiver is gone when the session ended meanwhile.
@@ -291,16 +295,27 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
         return;
     }
 
+    let notes = shows_notes(inner.height, app.items.len());
+    let rows = if notes { 2 } else { 1 };
     let mut lines = Vec::new();
     for (i, item) in app.items.iter().enumerate() {
         let selected = i == app.cursor;
         let number = format!("{} {}. ", if selected { "›" } else { " " }, i + 1);
+        let indent = Span::raw(&number).width();
+        let note = notes.then(|| {
+            let width = (inner.width as usize).saturating_sub(indent);
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(truncate(&item.note, width), NOTE),
+            ])
+        });
         if selected && let Some((text, x)) = edited(app, Field::Status) {
-            place_cursor(f, inner, Span::raw(&number).width() as u16 + x, i as u16);
+            place_cursor(f, inner, indent as u16 + x, (i * rows) as u16);
             lines.push(Line::from(vec![
                 Span::styled(number, Style::new().fg(ACCENT)),
                 Span::styled(text, Style::new().fg(ACCENT)),
             ]));
+            lines.extend(note);
             continue;
         }
         let style = if selected {
@@ -322,8 +337,35 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
             spans.push(Span::styled(" ⚠", Style::new().fg(WARN)));
         }
         lines.push(Line::from(spans));
+        lines.extend(note);
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Notes take a line under each item: dropped when they'd push items out.
+fn shows_notes(height: u16, items: usize) -> bool {
+    height as usize >= 2 * items
+}
+
+/// Cuts `text` to `width` cells, ending with `…` when cut.
+fn truncate(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
 }
 
 fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
@@ -336,13 +378,14 @@ fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
     let status = &item.current;
     let label = |s: &str| Span::styled(format!("{s:<8}"), Style::new().fg(DIM));
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::raw(format!("{} ", emoji_label(status))),
-            Span::styled(&status.text, Style::new().bold()),
-        ]),
-        Line::default(),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::raw(format!("{} ", emoji_label(status))),
+        Span::styled(&status.text, Style::new().bold()),
+    ])];
+    if !item.note.is_empty() {
+        lines.push(Line::styled(&item.note, NOTE));
+    }
+    lines.push(Line::default());
     let kind = if status.emoji.is_empty() {
         Span::styled("none", Style::new().fg(DIM))
     } else if Emojis::glyph(&status.emoji).is_some() {
@@ -437,7 +480,11 @@ mod tests {
     use super::*;
 
     fn screen(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        screen_of(app, 16)
+    }
+
+    fn screen_of(app: &App, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
         let now: ZonedDateTime = "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap();
         terminal.draw(|f| render(f, app, &now, 0)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -469,8 +516,14 @@ mod tests {
         app.on_generated(
             g.id,
             Ok(vec![
-                Status::parse(":partyparrot: Party time"),
-                Status::parse(":nope: Broken"),
+                Suggestion {
+                    status: Status::parse(":partyparrot: Party time"),
+                    note: "The Slack party parrot".into(),
+                },
+                Suggestion {
+                    status: Status::parse(":nope: Broken"),
+                    note: "A very long note that will never fit in the list, so it gets cut".into(),
+                },
             ]),
         );
         app
@@ -496,7 +549,8 @@ mod tests {
         let emojis = emojis();
         let mut app = ready(&emojis);
         app.on_key(KeyEvent::from(KeyCode::Down));
-        let screen = screen(&app);
+        // Taller: the long note wraps over two preview lines.
+        let screen = screen_of(&app, 20);
         assert!(screen.contains(":nope: (unknown)"), "{screen}");
         assert!(screen.contains("⚠ unknown emoji :nope:"), "{screen}");
     }
@@ -528,5 +582,44 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("Hint: x"), "{screen}");
         assert!(screen.contains("enter regenerate · esc cancel"), "{screen}");
+    }
+
+    #[test]
+    fn shows_notes_under_items_and_in_the_preview() {
+        let emojis = emojis();
+        let screen = screen(&ready(&emojis));
+        let lines: Vec<&str> = screen.lines().collect();
+        let first = lines
+            .iter()
+            .position(|l| l.contains("› 1. :partyparrot: Party time"))
+            .unwrap();
+        assert!(
+            lines[first + 1].contains("│     The Slack party parrot"),
+            "{screen}"
+        );
+        assert!(
+            lines[first + 3].contains("A very long note that will never fit in the lis…│"),
+            "{screen}"
+        );
+        // In the preview, under the status.
+        assert!(
+            lines[first + 1].contains("│The Slack party parrot"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn drops_notes_from_the_list_when_short_of_rows() {
+        let emojis = emojis();
+        let screen = screen_of(&ready(&emojis), 9);
+        assert!(screen.contains("2. :nope: Broken"), "{screen}");
+        assert!(!screen.contains("A very long note"), "{screen}");
+    }
+
+    #[test]
+    fn truncates_by_cells() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("🎉🎉🎉", 4), "🎉…");
     }
 }

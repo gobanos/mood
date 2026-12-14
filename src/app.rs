@@ -5,13 +5,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::emoji::Emojis;
 use crate::expiry::Expiry;
-use crate::status::Status;
+use crate::status::{Status, Suggestion};
 
 pub struct Item {
     /// As the LLM wrote it.
     pub original: Status,
     /// After edits.
     pub current: Status,
+    /// The LLM's note on `original`, empty when it gave none.
+    pub note: String,
 }
 
 impl Item {
@@ -185,18 +187,20 @@ impl<'a> App<'a> {
         }
     }
 
-    pub fn on_generated(&mut self, id: u64, result: Result<Vec<Status>, String>) {
+    pub fn on_generated(&mut self, id: u64, result: Result<Vec<Suggestion>, String>) {
         let Some(pending) = self.pending.take_if(|p| p.id == id) else {
             return;
         };
         match result {
             Ok(suggestions) => {
-                self.shown.extend(suggestions.iter().cloned());
+                self.shown
+                    .extend(suggestions.iter().map(|s| s.status.clone()));
                 self.items = suggestions
                     .into_iter()
                     .map(|s| Item {
-                        original: s.clone(),
-                        current: s,
+                        original: s.status.clone(),
+                        current: s.status,
+                        note: s.note,
                     })
                     .collect();
                 self.cursor = 0;
@@ -364,6 +368,13 @@ mod tests {
         Status::parse(s)
     }
 
+    fn suggestion(s: &str) -> Suggestion {
+        Suggestion {
+            status: status(s),
+            note: String::new(),
+        }
+    }
+
     fn app(emojis: &Emojis) -> App<'_> {
         App::new(
             emojis,
@@ -381,8 +392,8 @@ mod tests {
         app.on_generated(
             g.id,
             Ok(vec![
-                status(":coffee: Need coffee"),
-                status(":zzz: Nap time"),
+                suggestion(":coffee: Need coffee"),
+                suggestion(":zzz: Nap time"),
             ]),
         );
         app
@@ -426,11 +437,23 @@ mod tests {
         assert!(app.generating());
         assert!(app.items.is_empty());
 
-        app.on_generated(g.id, Ok(vec![status(":coffee: Need coffee")]));
+        app.on_generated(g.id, Ok(vec![suggestion(":coffee: Need coffee")]));
         assert!(!app.generating());
         assert_eq!(app.items.len(), 1);
         assert_eq!(app.shown, vec![status(":coffee: Need coffee")]);
         assert_eq!(app.batch_mood.as_deref(), Some("tired"));
+    }
+
+    #[test]
+    fn keeps_the_note_on_the_item() {
+        let emojis = emojis();
+        let mut app = app(&emojis);
+        let g = generate(Some(app.start()));
+        let mut s = suggestion(":zzz: Nap");
+        s.note = "Garfield".into();
+        app.on_generated(g.id, Ok(vec![s]));
+        assert_eq!(app.items[0].note, "Garfield");
+        assert_eq!(app.shown, vec![status(":zzz: Nap")]);
     }
 
     #[test]
@@ -442,7 +465,7 @@ mod tests {
         assert!(!app.generating());
 
         // Arrives after the cancel: dropped.
-        app.on_generated(g.id, Ok(vec![status(":coffee: Need coffee")]));
+        app.on_generated(g.id, Ok(vec![suggestion(":coffee: Need coffee")]));
         assert!(app.items.is_empty());
         assert!(app.shown.is_empty());
 
@@ -457,10 +480,10 @@ mod tests {
         let second = generate(press(&mut app, KeyCode::Char('r')));
         assert_ne!(first.id, second.id);
 
-        app.on_generated(first.id, Ok(vec![status(":one: Old")]));
+        app.on_generated(first.id, Ok(vec![suggestion(":one: Old")]));
         assert!(app.items.is_empty());
         assert!(app.generating());
-        app.on_generated(second.id, Ok(vec![status(":two: New")]));
+        app.on_generated(second.id, Ok(vec![suggestion(":two: New")]));
         assert_eq!(app.items[0].current, status(":two: New"));
     }
 
@@ -482,7 +505,7 @@ mod tests {
         let mut app = ready(&emojis);
         press(&mut app, KeyCode::Down);
         let g = generate(press(&mut app, KeyCode::Char('r')));
-        app.on_generated(g.id, Ok(vec![status(":tada: Party")]));
+        app.on_generated(g.id, Ok(vec![suggestion(":tada: Party")]));
         assert_eq!(app.items.len(), 1);
         assert_eq!(app.cursor, 0);
         assert_eq!(app.shown.len(), 3);
@@ -513,7 +536,7 @@ mod tests {
 
         // The shown list still comes from the old mood until the new one lands.
         assert_eq!(app.batch_mood.as_deref(), Some("tired"));
-        app.on_generated(g.id, Ok(vec![status(":tada: Party")]));
+        app.on_generated(g.id, Ok(vec![suggestion(":tada: Party")]));
         assert_eq!(app.batch_mood.as_deref(), Some("tired, happy"));
     }
 

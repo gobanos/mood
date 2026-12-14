@@ -28,8 +28,12 @@ pub fn system(count: usize) -> String {
          Learn the person's taste from their history. What they picked matters; how they edited it matters most, \
          since the edit is what they really wanted. What they asked for while regenerating tells their taste too. Steer away from the kind of suggestions they did not pick.\n\
          Return exactly {count} different suggestions as strict JSON, nothing else:\n\
-         {{\"suggestions\":[{{\"emoji\":\":shortcode:\",\"text\":\"...\"}}]}}\n\
-         The text has no emoji and at most {MAX_TEXT_CHARS} characters."
+         {{\"suggestions\":[{{\"emoji\":\":shortcode:\",\"text\":\"...\",\"note\":\"...\"}}]}}\n\
+         The text has no emoji and at most {MAX_TEXT_CHARS} characters.\n\
+         The note is for the person only, never published: one line, at most 100 characters. \
+         It names the reference behind the status (film, song, meme...) when there is one, \
+         and may add in a few words why it fits the mood or their taste. \
+         Write the note in the language of today's mood; with no mood, in the language of the status."
     )
 }
 
