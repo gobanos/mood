@@ -6,11 +6,13 @@ mod llm;
 mod prompt;
 mod slack;
 mod status;
+mod telemetry;
 mod ui;
 
 use anyhow::Result;
 use clap::Parser;
 use jiff::{Timestamp, ZonedDateTime};
+use tracing::{debug, error, info};
 
 use crate::config::{Config, Secrets};
 use crate::emoji::Emojis;
@@ -37,14 +39,24 @@ struct Cli {
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let cli = Cli::parse();
+    let telemetry = telemetry::init();
+    let result = tracing::info_span!("mood").in_scope(|| {
+        let result = run(cli, telemetry.verbose);
+        if let Err(e) = &result {
+            // Printed plainly below; this one is for OTel only.
+            error!(target: telemetry::EXIT_TARGET, "{e:#}");
+        }
+        result
+    });
+    telemetry.shutdown();
+    if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli, verbose: bool) -> Result<()> {
     let config = Config::load()?;
     let secrets = Secrets::from_env()?;
     let expiry = if cli.never {
@@ -62,11 +74,19 @@ fn run() -> Result<()> {
 
     let history_path = config::history_path()?;
     let history = history::load(&history_path)?;
+    info!(
+        entries = history.len(),
+        selected = history::recent(&history, config.history_selected).len(),
+        unselected = history::unselected(&history, config.history_unselected).len(),
+        "history loaded"
+    );
     let emojis = Emojis::load(&secrets.slack_token, &config::emoji_cache_path()?);
     let system = prompt::system(config.suggestions);
 
     let mut shown: Vec<Status> = Vec::new();
+    let mut calls = 0;
     loop {
+        calls += 1;
         let now = ZonedDateTime::now();
         let user = prompt::user(&prompt::Request {
             now: &now,
@@ -78,17 +98,35 @@ fn run() -> Result<()> {
             session: &shown,
         });
         eprintln!("Thinking…");
-        let suggestions = llm::suggest(&config, &secrets.llm_key, &system, &user);
-        clear_line();
+        let suggestions = llm::suggest(&config, &secrets.llm_key, calls, &system, &user);
+        if !verbose {
+            clear_line();
+        }
         let suggestions = suggestions?;
+        for s in &suggestions {
+            debug!(status = %s, problem = s.problem(&emojis), "suggestion");
+        }
         shown.extend(suggestions.iter().cloned());
 
         let mut picker = Picker::new(suggestions, &emojis);
         match picker.run()? {
-            Action::Quit => return Ok(()),
-            Action::Regenerate => continue,
+            Action::Quit => {
+                info!("quit without publishing");
+                return Ok(());
+            }
+            Action::Regenerate => {
+                info!("regenerate");
+                continue;
+            }
             Action::Publish(i) => {
                 let item = &picker.items[i];
+                info!(
+                    pick = i + 1,
+                    edited = item.current != item.original,
+                    original = %item.original,
+                    published = %item.current,
+                    "publish"
+                );
                 let now = ZonedDateTime::now();
                 let expires_at = expiry.at(&now)?;
                 let expiration = expires_at.map(Timestamp::as_second).unwrap_or(0);

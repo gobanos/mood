@@ -23,6 +23,10 @@ model = "anthropic/claude-haiku-5.5"
 # suggestions = 5
 # history_selected = 50
 # history_unselected = 30
+
+# Optional, merged into the LLM request body:
+# [extra_body]
+# reasoning = { effort = "low" }   # OpenRouter: ask for reasoning
 ```
 
 Env (e.g. via fnox):
@@ -31,3 +35,8 @@ Env (e.g. via fnox):
 - `MOOD_SLACK_TOKEN`: a user token (`xoxp-`) with `users.profile:write` and `emoji:read`.
 
 Custom emojis are cached a day in `~/.cache/mood/emojis.json`.
+
+## Logs
+
+- `RUST_LOG` filters stderr, default `mood=warn`. `RUST_LOG=mood=info` shows the steps and LLM latency/tokens, `mood=debug` adds full prompts, raw responses, reasoning (when the provider returns it) and the Slack request.
+- OTel traces + logs go over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (e.g. `http://localhost:5080/api/default` for OpenObserve, with `OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(email:password)>"`). `MOOD_OTEL_LOG` filters what's exported, default `mood=info`. Service name: `mood`, or `OTEL_SERVICE_NAME`.

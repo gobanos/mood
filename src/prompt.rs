@@ -21,7 +21,8 @@ pub fn system(count: usize) -> String {
     format!(
         "You write Slack statuses for one person.\n\
          Each status is short (a few words) with exactly one emoji, as a Slack :shortcode:. Light, fun tone.\n\
-         Write in English, unless the person's past statuses are mostly in another language: then use that one.\n\
+         Write in English, unless the person's past published statuses are mostly in another language: then use that one. \
+         Moods may be in any language: they never decide the status language.\n\
          Learn the person's taste from their history. What they picked matters; how they edited it matters most, \
          since the edit is what they really wanted. Steer away from the kind of suggestions they did not pick.\n\
          Return exactly {count} different suggestions as strict JSON, nothing else:\n\

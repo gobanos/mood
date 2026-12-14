@@ -28,6 +28,7 @@ impl Entry {
     }
 }
 
+#[tracing::instrument(name = "history", skip_all, fields(path = %path.display()))]
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,

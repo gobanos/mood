@@ -21,6 +21,9 @@ pub struct Config {
     pub history_selected: usize,
     #[serde(default = "default_history_unselected")]
     pub history_unselected: usize,
+    /// Merged into the LLM request body, e.g. `reasoning = { effort = "low" }`.
+    #[serde(default)]
+    pub extra_body: toml::Table,
 }
 
 fn default_expiration() -> Span {
@@ -42,6 +45,7 @@ pub struct Secrets {
 }
 
 impl Config {
+    #[tracing::instrument(name = "config")]
     pub fn load() -> Result<Self> {
         let path = config_path()?;
         let raw = std::fs::read_to_string(&path).with_context(|| {
@@ -52,6 +56,7 @@ impl Config {
         })?;
         let config: Config = toml::from_str(&raw)
             .with_context(|| format!("invalid config in {}", path.display()))?;
+        tracing::info!(path = %path.display(), base_url = %config.base_url, model = %config.model, "config loaded");
         if config.suggestions == 0 {
             bail!("`suggestions` must be at least 1");
         }

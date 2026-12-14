@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use tracing::{debug, info};
 
 use crate::status::Status;
 
 const API: &str = "https://slack.com/api";
 
 /// `expiration` is a unix timestamp, 0 for never.
+#[tracing::instrument(name = "slack.set_status", skip_all)]
 pub fn set_status(token: &str, status: &Status, expiration: i64) -> Result<()> {
     let body = json!({
         "profile": {
@@ -16,6 +18,7 @@ pub fn set_status(token: &str, status: &Status, expiration: i64) -> Result<()> {
             "status_expiration": expiration,
         }
     });
+    debug!(%body, "users.profile.set");
     let res = reqwest::blocking::Client::new()
         .post(format!("{API}/users.profile.set"))
         .bearer_auth(token)
@@ -23,9 +26,11 @@ pub fn set_status(token: &str, status: &Status, expiration: i64) -> Result<()> {
         .send()
         .context("can't reach Slack")?;
     check(res).context("users.profile.set failed")?;
+    info!(emoji = %status.emoji, text = %status.text, expiration, "status set");
     Ok(())
 }
 
+#[tracing::instrument(name = "slack.emoji_list", skip_all)]
 pub fn emoji_list(token: &str) -> Result<BTreeSet<String>> {
     let res = reqwest::blocking::Client::new()
         .get(format!("{API}/emoji.list"))

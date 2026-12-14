@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
+use tracing::{info, warn};
 
 use crate::slack;
 
@@ -16,11 +17,17 @@ pub struct Emojis {
 impl Emojis {
     /// Uses the cache while fresh, refreshes it otherwise. A failed refresh
     /// falls back on the stale cache, or on standard emojis only, with a warning.
+    #[tracing::instrument(name = "emojis", skip_all)]
     pub fn load(token: &str, cache: &Path) -> Self {
         let cached = read_cache(cache);
         if let Some((names, age)) = &cached
             && *age < CACHE_TTL
         {
+            info!(
+                custom = names.len(),
+                age_s = age.as_secs(),
+                "emoji cache fresh"
+            );
             return Self {
                 custom: names.clone(),
             };
@@ -28,20 +35,22 @@ impl Emojis {
         match slack::emoji_list(token) {
             Ok(names) => {
                 if let Err(e) = write_cache(cache, &names) {
-                    eprintln!("warning: can't write the emoji cache: {e:#}");
+                    warn!("can't write the emoji cache: {e:#}");
                 }
+                info!(custom = names.len(), "emoji cache refreshed");
                 Self { custom: names }
             }
             Err(e) => {
                 let custom = match cached {
                     Some((names, _)) => {
-                        eprintln!(
-                            "warning: can't refresh custom emojis ({e:#}), using the old cache"
+                        warn!(
+                            custom = names.len(),
+                            "can't refresh custom emojis ({e:#}), using the old cache"
                         );
                         names
                     }
                     None => {
-                        eprintln!("warning: can't fetch custom emojis ({e:#}), standard ones only");
+                        warn!("can't fetch custom emojis ({e:#}), standard ones only");
                         BTreeSet::new()
                     }
                 };
