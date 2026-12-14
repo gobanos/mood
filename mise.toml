@@ -1,0 +1,10 @@
+[tools]
+rust = { version = "stable", components = "clippy,rustfmt" }
+
+[tasks.check]
+description = "Formatting and lints"
+run = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings"]
+
+[tasks.install]
+description = "Install the mood binary"
+run = "cargo install --path ."
