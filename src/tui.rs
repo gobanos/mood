@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use jiff::{Timestamp, ZonedDateTime};
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,7 +17,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use tracing::{debug, info};
 
-use crate::app::{App, Command, Completion, Field, Generate, Message, Mode};
+use crate::app::{App, Command, Completion, Field, Generate, Hits, Message, Mode};
 use crate::config::Config;
 use crate::emoji::{Emojis, Kind};
 use crate::expiry::Expiry;
@@ -59,8 +62,14 @@ pub fn run(app: &mut App, deps: &Deps) -> Result<Outcome> {
     // Dropped last: the logs print once the screen is back.
     let _hold = telemetry::hold_stderr();
     let mut terminal = ratatui::try_init()?;
-    let pictures = Pictures::new(config::emoji_images_dir()?);
-    let result = Session::new(deps, pictures).run(&mut terminal, app);
+    let result = config::emoji_images_dir().and_then(|dir| {
+        // Queries the terminal: before mouse events can get in the way.
+        let pictures = Pictures::new(dir);
+        // Native text selection needs Shift while it's on.
+        execute!(std::io::stdout(), EnableMouseCapture)?;
+        Session::new(deps, pictures).run(&mut terminal, app)
+    });
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -111,20 +120,23 @@ impl<'d, 'a> Session<'d, 'a> {
             }
             self.pictures.poll();
             self.draw(terminal, app)?;
-            if event::poll(TICK)?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                command = app.on_key(key);
+            if event::poll(TICK)? {
+                command = match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
+                    Event::Mouse(mouse) => app.on_mouse(mouse, Instant::now()),
+                    _ => None,
+                };
             }
         }
     }
 
-    fn draw(&mut self, terminal: &mut DefaultTerminal, app: &App) -> Result<()> {
+    fn draw(&mut self, terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         let frame = (self.started.elapsed().as_millis() / TICK.as_millis()) as usize;
         let now = ZonedDateTime::now();
         let pictures = &mut self.pictures;
-        terminal.draw(|f| render(f, app, &now, frame, Some(pictures)))?;
+        let mut hits = Hits::default();
+        terminal.draw(|f| hits = render(f, app, &now, frame, Some(pictures)))?;
+        app.hits = hits;
         Ok(())
     }
 
@@ -183,13 +195,14 @@ impl<'d, 'a> Session<'d, 'a> {
 }
 
 /// `spinner` is the animation frame. No `pictures`, no emoji images.
+/// Returns where the clickable parts went.
 pub fn render(
     f: &mut Frame,
     app: &App,
     now: &ZonedDateTime,
     spinner: usize,
     pictures: Option<&mut Pictures>,
-) {
+) -> Hits {
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(5),
@@ -198,10 +211,12 @@ pub fn render(
     .areas(f.area());
     let [list, preview] =
         Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
-    render_header(f, app, now, header);
-    render_list(f, app, spinner, list);
+    let mut hits = Hits::default();
+    render_header(f, app, now, header, &mut hits);
+    render_list(f, app, spinner, list, &mut hits);
     render_preview(f, app, now, preview, pictures);
-    render_footer(f, app, footer);
+    render_footer(f, app, footer, &mut hits);
+    hits
 }
 
 fn block(title: &str) -> Block<'_> {
@@ -214,6 +229,12 @@ fn block(title: &str) -> Block<'_> {
 fn place_cursor(f: &mut Frame, area: Rect, x: u16, y: u16) {
     let x = (area.x + x).min(area.right().saturating_sub(1));
     f.set_cursor_position(Position::new(x, area.y + y));
+}
+
+/// Row `y` of `area`, from `x` cells in: where an edited field's text sits.
+fn field_at(area: Rect, x: u16, y: u16) -> Rect {
+    let x = x.min(area.width);
+    Rect::new(area.x + x, area.y + y, area.width - x, 1).intersection(area)
 }
 
 /// The text of `field` when it's being edited, and the cursor's cell offset.
@@ -234,7 +255,7 @@ fn until(expiry: &Expiry, now: &ZonedDateTime) -> String {
     }
 }
 
-fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
+fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect, hits: &mut Hits) {
     let block = block("mood");
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -244,6 +265,7 @@ fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
     let mood = match (edited(app, Field::Mood), &app.mood) {
         (Some((text, x)), _) => {
             place_cursor(f, inner, LABEL + x, 0);
+            hits.field = field_at(inner, LABEL, 0);
             Line::from(vec![
                 label("Mood"),
                 Span::styled(text, Style::new().fg(ACCENT)),
@@ -258,6 +280,7 @@ fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
     let expiry = match edited(app, Field::Expiry) {
         Some((text, x)) => {
             place_cursor(f, inner, LABEL + x, 1);
+            hits.field = field_at(inner, LABEL, 1);
             Line::from(vec![
                 label("Expires"),
                 Span::styled(text, Style::new().fg(ACCENT)),
@@ -284,7 +307,7 @@ fn emoji_label(emojis: &Emojis, status: &Status) -> String {
     }
 }
 
-fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
+fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect, hits: &mut Hits) {
     let title = if app.generating() {
         format!("suggestions {}", SPINNER[spinner % SPINNER.len()])
     } else {
@@ -293,6 +316,7 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
     let block = block(&title);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    hits.list = area;
 
     if app.items.is_empty() {
         let text = if app.generating() {
@@ -313,6 +337,16 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
     // The edited line's start, where the emoji popup hangs.
     let mut popup_at = None;
     for (i, item) in app.items.iter().enumerate() {
+        let rows_at = Rect::new(
+            inner.x,
+            inner.y + (i * rows) as u16,
+            inner.width,
+            rows as u16,
+        )
+        .intersection(inner);
+        if !rows_at.is_empty() {
+            hits.items.push((rows_at, i));
+        }
         let selected = i == app.cursor;
         let number = format!("{} {}. ", if selected { "›" } else { " " }, i + 1);
         let indent = Span::raw(&number).width();
@@ -325,6 +359,7 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
         });
         if selected && let Some((text, x)) = edited(app, Field::Status) {
             place_cursor(f, inner, indent as u16 + x, (i * rows) as u16);
+            hits.field = field_at(inner, indent as u16, (i * rows) as u16);
             popup_at = Some((inner.x + indent as u16, inner.y + (i * rows) as u16));
             lines.push(Line::from(vec![
                 Span::styled(number, Style::new().fg(ACCENT)),
@@ -360,12 +395,19 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
     }
     f.render_widget(Paragraph::new(lines), inner);
     if let (Some(c), Some((x, y))) = (app.completion(), popup_at) {
-        render_completion(f, app.emojis(), c, x, y);
+        render_completion(f, app.emojis(), c, x, y, hits);
     }
 }
 
 /// Under the edited line at (`x`, `y`), or over it when there's no room.
-fn render_completion(f: &mut Frame, emojis: &Emojis, c: &Completion, x: u16, y: u16) {
+fn render_completion(
+    f: &mut Frame,
+    emojis: &Emojis,
+    c: &Completion,
+    x: u16,
+    y: u16,
+    hits: &mut Hits,
+) {
     let lines: Vec<Line> = c
         .names
         .iter()
@@ -390,6 +432,17 @@ fn render_completion(f: &mut Frame, emojis: &Emojis, c: &Completion, x: u16, y: 
         y.saturating_sub(height)
     };
     let area = Rect::new(x, y, width, height).intersection(screen);
+    hits.popup = area;
+    let rows = Block::bordered().inner(area);
+    hits.completions = (0..c.names.len())
+        .map(|i| {
+            (
+                Rect::new(rows.x, rows.y + i as u16, rows.width, 1).intersection(rows),
+                i,
+            )
+        })
+        .filter(|(r, _)| !r.is_empty())
+        .collect();
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines).block(Block::bordered().border_style(Style::new().fg(DIM))),
@@ -510,11 +563,12 @@ fn wrapped_height(line: &Line, width: u16) -> u16 {
     (line.width() as u16).div_ceil(width.max(1)).max(1)
 }
 
-fn render_footer(f: &mut Frame, app: &App, area: Rect) {
+fn render_footer(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let [top, help] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let line = if let Some((text, x)) = edited(app, Field::Hint) {
         const LABEL: &str = " Hint: ";
         place_cursor(f, top, LABEL.len() as u16 + x, 0);
+        hits.field = field_at(top, LABEL.len() as u16, 0);
         Line::from(vec![
             Span::styled(LABEL, Style::new().fg(DIM)),
             Span::styled(text, Style::new().fg(ACCENT)),
@@ -565,7 +619,9 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     use super::*;
 
@@ -576,7 +632,11 @@ mod tests {
     fn screen_of(app: &App, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
         let now: ZonedDateTime = "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap();
-        terminal.draw(|f| render(f, app, &now, 0, None)).unwrap();
+        terminal
+            .draw(|f| {
+                render(f, app, &now, 0, None);
+            })
+            .unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -728,6 +788,169 @@ mod tests {
         let screen = screen_of(&ready(&emojis), 9);
         assert!(screen.contains("2. :nope: Broken"), "{screen}");
         assert!(!screen.contains("A very long note"), "{screen}");
+    }
+
+    /// Draws `app` and records its hits, like the session does.
+    fn draw(app: &mut App, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+        let now: ZonedDateTime = "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap();
+        let mut hits = Hits::default();
+        terminal
+            .draw(|f| hits = render(f, app, &now, 0, None))
+            .unwrap();
+        app.hits = hits;
+        terminal
+    }
+
+    /// The cell where `text` starts on screen.
+    fn find(app: &mut App, text: &str) -> (u16, u16) {
+        let terminal = draw(app, 20);
+        let buffer = terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let rest: String = (x..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                if rest.starts_with(text) {
+                    return (x, y);
+                }
+            }
+        }
+        panic!("{text:?} not on screen");
+    }
+
+    fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(app: &mut App, at: (u16, u16), when: Instant) -> Option<Command> {
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), at), when)
+    }
+
+    /// Clicks on `text`, `dx` cells after its start.
+    fn click_on(app: &mut App, text: &str, dx: u16, when: Instant) -> Option<Command> {
+        let (x, y) = find(app, text);
+        click(app, (x + dx, y), when)
+    }
+
+    fn edit_status_with(app: &mut App, typed: &str) {
+        app.on_key(KeyEvent::from(KeyCode::Char('e')));
+        app.on_key(KeyEvent::from(KeyCode::Home));
+        for c in typed.chars() {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn click_selects_and_double_click_publishes() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        let t = Instant::now();
+        assert!(click_on(&mut app, "2. :nope:", 0, t).is_none());
+        assert_eq!(app.cursor, 1);
+        // On the note row too.
+        assert!(click_on(&mut app, "The Slack party parrot", 0, t).is_none());
+        assert_eq!(app.cursor, 0);
+        let publish = click_on(
+            &mut app,
+            "1. :partyparrot:",
+            0,
+            t + Duration::from_millis(100),
+        );
+        assert!(matches!(publish, Some(Command::Publish(0))), "{publish:?}");
+    }
+
+    #[test]
+    fn slow_clicks_and_clicks_on_two_items_dont_publish() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        let t = Instant::now();
+        click_on(&mut app, "1. :partyparrot:", 0, t);
+        assert!(click_on(&mut app, "1. :partyparrot:", 0, t + Duration::from_secs(1)).is_none());
+        click_on(&mut app, "2. :nope:", 0, t);
+        assert!(click_on(&mut app, "1. :partyparrot:", 0, t).is_none());
+    }
+
+    #[test]
+    fn double_click_on_a_broken_status_explains() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        let t = Instant::now();
+        click_on(&mut app, "2. :nope:", 0, t);
+        assert!(click_on(&mut app, "2. :nope:", 0, t).is_none());
+        assert!(matches!(&app.message, Some(Message::Error(e)) if e.contains("unknown emoji")));
+    }
+
+    #[test]
+    fn wheel_moves_through_the_list_without_wrapping() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        let at = find(&mut app, "1. :partyparrot:");
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, at), Instant::now());
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, at), Instant::now());
+        assert_eq!(app.cursor, 1);
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, at), Instant::now());
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, at), Instant::now());
+        assert_eq!(app.cursor, 0);
+        // Outside the list: nothing.
+        let header = find(&mut app, "Mood");
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, header), Instant::now());
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn click_in_a_field_moves_its_cursor() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        app.on_key(KeyEvent::from(KeyCode::Char('m')));
+        click_on(&mut app, "tired", 2, Instant::now());
+        assert_eq!(app.editing().unwrap().1.pos(), 2);
+        // Past the end: at the end.
+        click_on(&mut app, "tired", 30, Instant::now());
+        assert_eq!(app.editing().unwrap().1.pos(), 5);
+    }
+
+    #[test]
+    fn click_in_the_popup_inserts_the_shortcode() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        edit_status_with(&mut app, ":snowm");
+        click_on(&mut app, ":snowman_without_snow:", 0, Instant::now());
+        assert!(app.completion().is_none());
+        let clicked = app.editing().unwrap().1.text().to_string();
+
+        // Same as picking it with the keyboard.
+        let mut keyed = ready(&emojis);
+        edit_status_with(&mut keyed, ":snowm");
+        keyed.on_key(KeyEvent::from(KeyCode::Down));
+        keyed.on_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(clicked, keyed.editing().unwrap().1.text());
+        assert!(clicked.starts_with(":snowman_without_snow: "), "{clicked}");
+    }
+
+    #[test]
+    fn wheel_in_the_popup_moves_its_selection() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        edit_status_with(&mut app, ":snowm");
+        let at = find(&mut app, ":snowman:");
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, at), Instant::now());
+        assert_eq!(app.completion().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn click_outside_closes_the_popup_but_keeps_the_edit() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        edit_status_with(&mut app, ":snowm");
+        click_on(&mut app, "Expires", 0, Instant::now());
+        assert!(app.completion().is_none());
+        assert_eq!(app.editing().unwrap().0, Field::Status);
     }
 
     #[test]

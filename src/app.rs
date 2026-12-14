@@ -1,7 +1,11 @@
 //! The picker's state and what each key does to it. No I/O: the caller runs
 //! the returned commands and feeds their results back.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::text::Span;
 
 use crate::emoji::Emojis;
 use crate::expiry::Expiry;
@@ -30,6 +34,28 @@ pub enum Field {
     Status,
     /// A one-off instruction for the next generation.
     Hint,
+}
+
+/// Two clicks on the same item closer than this publish it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// Where the last draw put what can be clicked, in screen cells.
+#[derive(Debug, Default)]
+pub struct Hits {
+    /// The suggestions box.
+    pub list: Rect,
+    /// Each visible item's rows, note included, with its index.
+    pub items: Vec<(Rect, usize)>,
+    /// The emoji popup, border included.
+    pub popup: Rect,
+    /// Each popup name's row, with its index.
+    pub completions: Vec<(Rect, usize)>,
+    /// The edited field, from its text's first cell to the end of the row.
+    pub field: Rect,
+}
+
+fn find<T: Copy>(hits: &[(Rect, T)], at: Position) -> Option<T> {
+    hits.iter().find(|(r, _)| r.contains(at)).map(|(_, t)| *t)
 }
 
 /// Most names the emoji popup lists.
@@ -123,6 +149,19 @@ impl Input {
         }
     }
 
+    /// Puts the cursor on the char drawn at `cell` cells from the start.
+    fn click(&mut self, cell: u16) {
+        let mut used = 0;
+        self.pos = self
+            .text
+            .chars()
+            .take_while(|c| {
+                used += Span::raw(c.to_string()).width();
+                used <= cell as usize
+            })
+            .count();
+    }
+
     /// Swaps the `:shortcode` being typed for `with`, then a space and the cursor.
     fn replace_shortcode(&mut self, with: &str) {
         let rest = self.text[self.shortcode_end()..].trim_start();
@@ -201,6 +240,10 @@ pub struct App<'a> {
     pub hints: Vec<String>,
     /// The mood the shown items were generated from.
     pub batch_mood: Option<String>,
+    /// Set by the caller after each draw.
+    pub hits: Hits,
+    /// The last click on an item, for double clicks.
+    last_click: Option<(Instant, usize)>,
     pending: Option<Pending>,
     last_id: u64,
 }
@@ -218,6 +261,8 @@ impl<'a> App<'a> {
             shown: Vec::new(),
             hints: Vec::new(),
             batch_mood: None,
+            hits: Hits::default(),
+            last_click: None,
             pending: None,
             last_id: 0,
         }
@@ -345,6 +390,85 @@ impl<'a> App<'a> {
         }
     }
 
+    /// `now` tells a double click from two clicks.
+    pub fn on_mouse(&mut self, mouse: MouseEvent, now: Instant) -> Option<Command> {
+        let at = Position::new(mouse.column, mouse.row);
+        let hits = &self.hits;
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.message = None;
+                return self.on_click(at, now);
+            }
+            _ => return None,
+        };
+        match &mut self.mode {
+            Mode::Edit {
+                completion: Some(c),
+                ..
+            } if hits.popup.contains(at) => {
+                let last = c.names.len() - 1;
+                c.selected = if up {
+                    c.selected.saturating_sub(1)
+                } else {
+                    (c.selected + 1).min(last)
+                };
+            }
+            Mode::Pick if hits.list.contains(at) && !self.items.is_empty() => {
+                let last = self.items.len() - 1;
+                self.cursor = if up {
+                    self.cursor.saturating_sub(1)
+                } else {
+                    (self.cursor + 1).min(last)
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn on_click(&mut self, at: Position, now: Instant) -> Option<Command> {
+        let emojis = self.emojis;
+        let hits = &self.hits;
+        match &mut self.mode {
+            Mode::Pick => {
+                let i = find(&hits.items, at)?;
+                let double = self
+                    .last_click
+                    .is_some_and(|(t, j)| j == i && now.duration_since(t) < DOUBLE_CLICK);
+                self.cursor = i;
+                if double {
+                    self.last_click = None;
+                    return self.publish();
+                }
+                self.last_click = Some((now, i));
+            }
+            Mode::Edit {
+                input,
+                completion: Some(c),
+                ..
+            } if hits.popup.contains(at) => {
+                if let Some(i) = find(&hits.completions, at) {
+                    c.selected = i;
+                    input.replace_shortcode(&c.shortcode());
+                    self.close_completion();
+                }
+            }
+            Mode::Edit { field, input, .. } => {
+                if hits.field.contains(at) {
+                    input.click(at.x - hits.field.x);
+                    let names = complete(emojis, *field, input);
+                    self.set_completion(names);
+                } else {
+                    // Only Esc cancels the edit.
+                    self.close_completion();
+                }
+            }
+        }
+        None
+    }
+
     fn close_completion(&mut self) {
         self.set_completion(Vec::new());
     }
@@ -370,15 +494,7 @@ impl<'a> App<'a> {
                     self.cursor = i;
                 }
             }
-            KeyCode::Enter if len > 0 => match self.items[self.cursor].current.problem(self.emojis)
-            {
-                Some(problem) => {
-                    self.message = Some(Message::Error(format!(
-                        "Can't publish: {problem}. Press e to edit."
-                    )))
-                }
-                None => return Some(Command::Publish(self.cursor)),
-            },
+            KeyCode::Enter if len > 0 => return self.publish(),
             KeyCode::Char('e') if len > 0 => {
                 let text = self.items[self.cursor].current.to_string();
                 self.edit(Field::Status, &text);
@@ -401,6 +517,19 @@ impl<'a> App<'a> {
             _ => {}
         }
         None
+    }
+
+    /// The item under the cursor, unless it can't be published.
+    fn publish(&mut self) -> Option<Command> {
+        match self.items[self.cursor].current.problem(self.emojis) {
+            Some(problem) => {
+                self.message = Some(Message::Error(format!(
+                    "Can't publish: {problem}. Press e to edit."
+                )));
+                None
+            }
+            None => Some(Command::Publish(self.cursor)),
+        }
     }
 
     fn edit(&mut self, field: Field, text: &str) {

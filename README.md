@@ -15,6 +15,7 @@ It opens a full-screen picker, prefilled with the mood and expiry given on the c
 - `m` change the mood (regenerates), `t` change the expiry (`2h`, `19:00`, `never`)
 - `r` regenerate, `R` regenerate with a one-off hint ("funnier", "no food")
 - `esc` cancels an edit or a generation, else quits; `q` quits, `ctrl-c` too while editing
+- mouse: click an item to choose it, double-click to publish, the wheel scrolls the list or the popup; click a popup name to insert it, click in a field to move its cursor. Hold `shift` to select text in the terminal
 
 The list stays usable while a new batch is on its way.
 Quitting records nothing; each publish appends one line to `~/.local/share/mood/history.jsonl`.
