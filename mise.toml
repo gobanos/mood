@@ -8,3 +8,11 @@ run = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings"]
 [tasks.install]
 description = "Install the mood binary"
 run = "cargo install --path ."
+
+[tasks.emoji-data]
+description = "Refresh data/emoji.json: standard emoji names, from iamcal/emoji-data"
+run = """
+curl -sSfL https://raw.githubusercontent.com/iamcal/emoji-data/master/emoji.json \
+  | jq -c 'sort_by(.sort_order) | .[] | {names: .short_names, unified}' \
+  | { echo '['; sed '$!s/$/,/'; echo ']'; } > data/emoji.json
+"""

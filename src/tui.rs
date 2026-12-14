@@ -10,17 +10,18 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use tracing::{debug, info};
 
-use crate::app::{App, Command, Field, Generate, Message, Mode};
+use crate::app::{App, Command, Completion, Field, Generate, Message, Mode};
 use crate::config::Config;
-use crate::emoji::Emojis;
+use crate::emoji::{Emojis, Kind};
 use crate::expiry::Expiry;
 use crate::history::Entry;
+use crate::picture::Pictures;
 use crate::status::{MAX_TEXT_CHARS, Status, Suggestion};
-use crate::{llm, prompt, slack, telemetry};
+use crate::{config, llm, prompt, slack, telemetry};
 
 const ACCENT: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
@@ -58,7 +59,8 @@ pub fn run(app: &mut App, deps: &Deps) -> Result<Outcome> {
     // Dropped last: the logs print once the screen is back.
     let _hold = telemetry::hold_stderr();
     let mut terminal = ratatui::try_init()?;
-    let result = Session::new(deps).run(&mut terminal, app);
+    let pictures = Pictures::new(config::emoji_images_dir()?);
+    let result = Session::new(deps, pictures).run(&mut terminal, app);
     ratatui::restore();
     result
 }
@@ -69,10 +71,11 @@ struct Session<'d, 'a> {
     rx: mpsc::Receiver<Generated>,
     calls: usize,
     started: Instant,
+    pictures: Pictures,
 }
 
 impl<'d, 'a> Session<'d, 'a> {
-    fn new(deps: &'d Deps<'a>) -> Self {
+    fn new(deps: &'d Deps<'a>, pictures: Pictures) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             deps,
@@ -80,6 +83,7 @@ impl<'d, 'a> Session<'d, 'a> {
             rx,
             calls: 0,
             started: Instant::now(),
+            pictures,
         }
     }
 
@@ -105,6 +109,7 @@ impl<'d, 'a> Session<'d, 'a> {
             while let Ok((id, result)) = self.rx.try_recv() {
                 app.on_generated(id, result);
             }
+            self.pictures.poll();
             self.draw(terminal, app)?;
             if event::poll(TICK)?
                 && let Event::Key(key) = event::read()?
@@ -115,10 +120,11 @@ impl<'d, 'a> Session<'d, 'a> {
         }
     }
 
-    fn draw(&self, terminal: &mut DefaultTerminal, app: &App) -> Result<()> {
+    fn draw(&mut self, terminal: &mut DefaultTerminal, app: &App) -> Result<()> {
         let frame = (self.started.elapsed().as_millis() / TICK.as_millis()) as usize;
         let now = ZonedDateTime::now();
-        terminal.draw(|f| render(f, app, &now, frame))?;
+        let pictures = &mut self.pictures;
+        terminal.draw(|f| render(f, app, &now, frame, Some(pictures)))?;
         Ok(())
     }
 
@@ -176,8 +182,14 @@ impl<'d, 'a> Session<'d, 'a> {
     }
 }
 
-/// `spinner` is the animation frame.
-pub fn render(f: &mut Frame, app: &App, now: &ZonedDateTime, spinner: usize) {
+/// `spinner` is the animation frame. No `pictures`, no emoji images.
+pub fn render(
+    f: &mut Frame,
+    app: &App,
+    now: &ZonedDateTime,
+    spinner: usize,
+    pictures: Option<&mut Pictures>,
+) {
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(5),
@@ -188,7 +200,7 @@ pub fn render(f: &mut Frame, app: &App, now: &ZonedDateTime, spinner: usize) {
         Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
     render_header(f, app, now, header);
     render_list(f, app, spinner, list);
-    render_preview(f, app, now, preview);
+    render_preview(f, app, now, preview, pictures);
     render_footer(f, app, footer);
 }
 
@@ -264,9 +276,9 @@ fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
     f.render_widget(Paragraph::new(vec![mood, expiry]), inner);
 }
 
-/// The glyph of a standard emoji, or its shortcode.
-fn emoji_label(status: &Status) -> String {
-    match Emojis::glyph(&status.emoji) {
+/// The glyph of a standard emoji (or an alias to one), or its shortcode.
+fn emoji_label(emojis: &Emojis, status: &Status) -> String {
+    match emojis.glyph(&status.emoji) {
         Some(glyph) => glyph.to_string(),
         None => status.emoji.clone(),
     }
@@ -298,6 +310,8 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
     let notes = shows_notes(inner.height, app.items.len());
     let rows = if notes { 2 } else { 1 };
     let mut lines = Vec::new();
+    // The edited line's start, where the emoji popup hangs.
+    let mut popup_at = None;
     for (i, item) in app.items.iter().enumerate() {
         let selected = i == app.cursor;
         let number = format!("{} {}. ", if selected { "›" } else { " " }, i + 1);
@@ -311,6 +325,7 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
         });
         if selected && let Some((text, x)) = edited(app, Field::Status) {
             place_cursor(f, inner, indent as u16 + x, (i * rows) as u16);
+            popup_at = Some((inner.x + indent as u16, inner.y + (i * rows) as u16));
             lines.push(Line::from(vec![
                 Span::styled(number, Style::new().fg(ACCENT)),
                 Span::styled(text, Style::new().fg(ACCENT)),
@@ -326,7 +341,11 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
         let mut spans = vec![
             Span::styled(number, style),
             Span::styled(
-                format!("{} {}", emoji_label(&item.current), item.current.text),
+                format!(
+                    "{} {}",
+                    emoji_label(app.emojis(), &item.current),
+                    item.current.text
+                ),
                 style,
             ),
         ];
@@ -340,6 +359,42 @@ fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
         lines.extend(note);
     }
     f.render_widget(Paragraph::new(lines), inner);
+    if let (Some(c), Some((x, y))) = (app.completion(), popup_at) {
+        render_completion(f, app.emojis(), c, x, y);
+    }
+}
+
+/// Under the edited line at (`x`, `y`), or over it when there's no room.
+fn render_completion(f: &mut Frame, emojis: &Emojis, c: &Completion, x: u16, y: u16) {
+    let lines: Vec<Line> = c
+        .names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let glyph = emojis.glyph(name).unwrap_or(" ");
+            let style = if i == c.selected {
+                Style::new().fg(ACCENT).add_modifier(Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            Line::styled(format!(" {glyph} :{name}: "), style)
+        })
+        .collect();
+    let screen = f.area();
+    let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2)
+        .min(screen.right().saturating_sub(x));
+    let height = lines.len() as u16 + 2;
+    let y = if y + 1 + height <= screen.bottom() {
+        y + 1
+    } else {
+        y.saturating_sub(height)
+    };
+    let area = Rect::new(x, y, width, height).intersection(screen);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(Block::bordered().border_style(Style::new().fg(DIM))),
+        area,
+    );
 }
 
 /// Notes take a line under each item: dropped when they'd push items out.
@@ -368,18 +423,29 @@ fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
+fn render_preview(
+    f: &mut Frame,
+    app: &App,
+    now: &ZonedDateTime,
+    area: Rect,
+    pictures: Option<&mut Pictures>,
+) {
     let block = block("preview");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some(item) = app.items.get(app.cursor) else {
         return;
     };
-    let status = &item.current;
+    // The highlighted emoji while choosing one.
+    let choosing = app.completion().map(|c| Status {
+        emoji: c.shortcode(),
+        text: item.current.text.clone(),
+    });
+    let status = choosing.as_ref().unwrap_or(&item.current);
     let label = |s: &str| Span::styled(format!("{s:<8}"), Style::new().fg(DIM));
 
     let mut lines = vec![Line::from(vec![
-        Span::raw(format!("{} ", emoji_label(status))),
+        Span::raw(format!("{} ", emoji_label(app.emojis(), status))),
         Span::styled(&status.text, Style::new().bold()),
     ])];
     if !item.note.is_empty() {
@@ -388,12 +454,14 @@ fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
     lines.push(Line::default());
     let kind = if status.emoji.is_empty() {
         Span::styled("none", Style::new().fg(DIM))
-    } else if Emojis::glyph(&status.emoji).is_some() {
-        Span::styled(format!("{} (standard)", status.emoji), Style::new())
-    } else if app.emojis().exists(&status.emoji) {
-        Span::styled(format!("{} (custom)", status.emoji), Style::new())
     } else {
-        Span::styled(format!("{} (unknown)", status.emoji), Style::new().fg(WARN))
+        match app.emojis().kind(&status.emoji) {
+            Kind::Standard => Span::styled(format!("{} (standard)", status.emoji), Style::new()),
+            Kind::Custom => Span::styled(format!("{} (custom)", status.emoji), Style::new()),
+            Kind::Unknown => {
+                Span::styled(format!("{} (unknown)", status.emoji), Style::new().fg(WARN))
+            }
+        }
     };
     lines.push(Line::from(vec![label("Emoji"), kind]));
     let chars = status.text.chars().count();
@@ -420,7 +488,26 @@ fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
         lines.push(Line::default());
         lines.push(Line::styled(format!("⚠ {problem}"), Style::new().fg(WARN)));
     }
+    let used: u16 = lines.iter().map(|l| wrapped_height(l, inner.width)).sum();
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    // The emoji, as big as the room left under the text allows.
+    let top = inner.y + used + 1;
+    if let Some(pictures) = pictures
+        && let Some(url) = app.emojis().picture_url(&status.emoji)
+        && top + MIN_PICTURE_ROWS <= inner.bottom()
+    {
+        let area = Rect::new(inner.x, top, inner.width, inner.bottom() - top);
+        pictures.render(&url, area, f.buffer_mut());
+    }
+}
+
+/// Fewer rows than this and the emoji isn't worth drawing.
+const MIN_PICTURE_ROWS: u16 = 3;
+
+/// The rows `line` takes once wrapped to `width`.
+fn wrapped_height(line: &Line, width: u16) -> u16 {
+    (line.width() as u16).div_ceil(width.max(1)).max(1)
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -450,6 +537,9 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn help_text(app: &App) -> &'static str {
+    if app.completion().is_some() {
+        return "↑↓ choose · tab/enter insert · esc close";
+    }
     match &app.mode {
         Mode::Edit {
             field: Field::Mood | Field::Hint,
@@ -471,7 +561,7 @@ fn help_text(app: &App) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -486,7 +576,7 @@ mod tests {
     fn screen_of(app: &App, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
         let now: ZonedDateTime = "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap();
-        terminal.draw(|f| render(f, app, &now, 0)).unwrap();
+        terminal.draw(|f| render(f, app, &now, 0, None)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -500,7 +590,10 @@ mod tests {
 
     fn emojis() -> Emojis {
         Emojis {
-            custom: BTreeSet::from(["partyparrot".to_string()]),
+            custom: BTreeMap::from([(
+                "partyparrot".to_string(),
+                "https://emoji.slack-edge.com/p.gif".to_string(),
+            )]),
         }
     }
 
@@ -582,6 +675,27 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("Hint: x"), "{screen}");
         assert!(screen.contains("enter regenerate · esc cancel"), "{screen}");
+    }
+
+    #[test]
+    fn shows_the_emoji_popup_and_previews_the_highlighted_one() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        app.on_key(KeyEvent::from(KeyCode::Char('e')));
+        app.on_key(KeyEvent::from(KeyCode::Home));
+        for c in ":snowm".chars() {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        let screen = screen_of(&app, 20);
+        // Wide glyphs leave an empty cell after them in the buffer.
+        assert!(screen.contains("☃️  :snowman: "), "{screen}");
+        assert!(screen.contains("⛄  :snowman_without_snow: "), "{screen}");
+        assert!(
+            screen.contains(":snowman_without_snow: (standard)"),
+            "{screen}"
+        );
+        assert!(screen.contains("esc close"), "{screen}");
     }
 
     #[test]

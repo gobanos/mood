@@ -32,9 +32,31 @@ pub enum Field {
     Hint,
 }
 
+/// Most names the emoji popup lists.
+const COMPLETIONS: usize = 8;
+
 pub enum Mode {
     Pick,
-    Edit { field: Field, input: Input },
+    Edit {
+        field: Field,
+        input: Input,
+        /// The emoji popup, while typing a leading `:shortcode`.
+        completion: Option<Completion>,
+    },
+}
+
+/// Emoji names for the `:shortcode` being typed.
+pub struct Completion {
+    /// Without colons.
+    pub names: Vec<String>,
+    pub selected: usize,
+}
+
+impl Completion {
+    /// The highlighted name, as a `:shortcode:`.
+    pub fn shortcode(&self) -> String {
+        format!(":{}:", self.names[self.selected])
+    }
 }
 
 /// A one-line text field.
@@ -71,6 +93,41 @@ impl Input {
             .char_indices()
             .nth(pos)
             .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// The end of the first word, in bytes.
+    fn first_word_end(&self) -> usize {
+        self.text
+            .find(char::is_whitespace)
+            .unwrap_or(self.text.len())
+    }
+
+    /// What follows the leading `:` when the cursor is in an unclosed
+    /// `:shortcode` at the start of the line.
+    fn emoji_query(&self) -> Option<&str> {
+        let cursor = self.byte(self.pos);
+        if !self.text.starts_with(':') || cursor > self.first_word_end() {
+            return None;
+        }
+        let typed = self.text.get(1..cursor)?;
+        (!typed.is_empty() && !typed.contains(':')).then_some(typed)
+    }
+
+    /// The end of the `:shortcode` being typed, in bytes: its closing colon
+    /// if the first word has one after the cursor, the cursor otherwise.
+    fn shortcode_end(&self) -> usize {
+        let cursor = self.byte(self.pos);
+        match self.text[cursor..self.first_word_end()].find(':') {
+            Some(i) => cursor + i + 1,
+            None => cursor,
+        }
+    }
+
+    /// Swaps the `:shortcode` being typed for `with`, then a space and the cursor.
+    fn replace_shortcode(&mut self, with: &str) {
+        let rest = self.text[self.shortcode_end()..].trim_start();
+        self.text = format!("{with} {rest}");
+        self.pos = with.chars().count() + 1;
     }
 
     fn handle(&mut self, key: KeyEvent) {
@@ -183,7 +240,15 @@ impl<'a> App<'a> {
     pub fn editing(&self) -> Option<(Field, &Input)> {
         match &self.mode {
             Mode::Pick => None,
-            Mode::Edit { field, input } => Some((*field, input)),
+            Mode::Edit { field, input, .. } => Some((*field, input)),
+        }
+    }
+
+    /// The emoji popup, when open.
+    pub fn completion(&self) -> Option<&Completion> {
+        match &self.mode {
+            Mode::Edit { completion, .. } => completion.as_ref(),
+            Mode::Pick => None,
         }
     }
 
@@ -227,9 +292,37 @@ impl<'a> App<'a> {
             return Some(Command::Quit);
         }
         self.message = None;
+        let emojis = self.emojis;
         match &mut self.mode {
             Mode::Pick => self.on_pick_key(key),
-            Mode::Edit { field, input } => match key.code {
+            Mode::Edit {
+                field,
+                input,
+                completion: Some(c),
+            } => {
+                match key.code {
+                    KeyCode::Esc => self.close_completion(),
+                    KeyCode::Up => {
+                        c.selected = c.selected.checked_sub(1).unwrap_or(c.names.len() - 1);
+                    }
+                    KeyCode::Down => c.selected = (c.selected + 1) % c.names.len(),
+                    KeyCode::Tab | KeyCode::Enter => {
+                        input.replace_shortcode(&c.shortcode());
+                        self.close_completion();
+                    }
+                    _ => {
+                        input.handle(key);
+                        let names = complete(emojis, *field, input);
+                        self.set_completion(names);
+                    }
+                }
+                None
+            }
+            Mode::Edit {
+                field,
+                input,
+                completion: None,
+            } => match key.code {
                 KeyCode::Esc => {
                     self.mode = Mode::Pick;
                     None
@@ -239,10 +332,26 @@ impl<'a> App<'a> {
                     self.submit(field, text)
                 }
                 _ => {
+                    let before = (input.text().to_string(), input.pos());
                     input.handle(key);
+                    // Moving and typing reopen it, Esc'd or not.
+                    if before != (input.text().to_string(), input.pos()) {
+                        let names = complete(emojis, *field, input);
+                        self.set_completion(names);
+                    }
                     None
                 }
             },
+        }
+    }
+
+    fn close_completion(&mut self) {
+        self.set_completion(Vec::new());
+    }
+
+    fn set_completion(&mut self, names: Vec<String>) {
+        if let Mode::Edit { completion, .. } = &mut self.mode {
+            *completion = (!names.is_empty()).then_some(Completion { names, selected: 0 });
         }
     }
 
@@ -298,6 +407,7 @@ impl<'a> App<'a> {
         self.mode = Mode::Edit {
             field,
             input: Input::new(text),
+            completion: None,
         };
     }
 
@@ -349,9 +459,17 @@ impl<'a> App<'a> {
     }
 }
 
+/// Emoji names for the status field's leading `:shortcode`.
+fn complete(emojis: &Emojis, field: Field, input: &Input) -> Vec<String> {
+    match (field, input.emoji_query()) {
+        (Field::Status, Some(query)) => emojis.complete(query, COMPLETIONS),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use jiff::Span;
@@ -360,7 +478,10 @@ mod tests {
 
     fn emojis() -> Emojis {
         Emojis {
-            custom: BTreeSet::from(["partyparrot".to_string()]),
+            custom: BTreeMap::from([(
+                "partyparrot".to_string(),
+                "https://emoji.slack-edge.com/p.gif".to_string(),
+            )]),
         }
     }
 
@@ -613,6 +734,117 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.items[1].current, status(":zzz: Nap time!"));
         assert_eq!(app.items[1].original, status(":zzz: Nap time"));
+    }
+
+    fn names<'s>(app: &'s App) -> Vec<&'s str> {
+        app.completion()
+            .map(|c| c.names.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// Edits the first status, emptied.
+    fn editing_empty_status(emojis: &Emojis) -> App<'_> {
+        let mut app = ready(emojis);
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Home);
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        app.on_key(ctrl_k);
+        app
+    }
+
+    #[test]
+    fn typing_a_shortcode_opens_the_emoji_popup() {
+        let emojis = emojis();
+        let mut app = editing_empty_status(&emojis);
+        typing(&mut app, ":");
+        assert!(app.completion().is_none(), "nothing typed yet");
+        typing(&mut app, "zz");
+        press(&mut app, KeyCode::Left);
+        let after_left = names(&app);
+        assert!(!after_left.is_empty(), "cursor inside");
+        assert!(
+            after_left.iter().all(|n| n.contains('z')),
+            "matches up to the cursor"
+        );
+        press(&mut app, KeyCode::End);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        typing(&mut app, "partyp");
+        assert_eq!(names(&app), ["partyparrot"]);
+        typing(&mut app, ": ");
+        assert!(app.completion().is_none(), "closed by the colon");
+    }
+
+    #[test]
+    fn the_popup_only_opens_on_a_leading_shortcode_in_a_status() {
+        let emojis = emojis();
+        let mut app = editing_empty_status(&emojis);
+        typing(&mut app, "Nap :sno");
+        assert!(app.completion().is_none());
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('m'));
+        typing(&mut app, ":sno");
+        assert!(app.completion().is_none(), "not in the mood");
+    }
+
+    #[test]
+    fn choosing_from_the_popup() {
+        let emojis = emojis();
+        let mut app = editing_empty_status(&emojis);
+        typing(&mut app, "Snow day");
+        press(&mut app, KeyCode::Home);
+        typing(&mut app, ":snowm");
+        assert_eq!(names(&app)[0], "snowman");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.completion().unwrap().shortcode(),
+            ":snowman_without_snow:"
+        );
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            app.completion().unwrap().selected,
+            names(&app).len() - 1,
+            "wraps"
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.completion().is_none());
+        assert_eq!(editing(&app), Some((Field::Status, ":snowman: Snow day")));
+        assert_eq!(app.editing().unwrap().1.pos(), ":snowman: ".len());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.items[0].current, status(":snowman: Snow day"));
+    }
+
+    #[test]
+    fn choosing_replaces_the_whole_shortcode() {
+        let emojis = emojis();
+        let mut app = editing_empty_status(&emojis);
+        typing(&mut app, ":zzz: Nap");
+        press(&mut app, KeyCode::Home);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        assert!(app.completion().is_some());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(editing(&app), Some((Field::Status, ":zzz: Nap")));
+    }
+
+    #[test]
+    fn esc_closes_the_popup_then_the_edit() {
+        let emojis = emojis();
+        let mut app = editing_empty_status(&emojis);
+        typing(&mut app, ":snowm");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.completion().is_none());
+        assert!(app.editing().is_some());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.items[0].current,
+            status(":snowm"),
+            "enter saves as typed"
+        );
     }
 
     #[test]

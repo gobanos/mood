@@ -97,3 +97,8 @@ pub fn history_path() -> Result<PathBuf> {
 pub fn emoji_cache_path() -> Result<PathBuf> {
     Ok(dir(dirs::cache_dir(), "cache")?.join("emojis.json"))
 }
+
+/// Emoji images shown in the preview.
+pub fn emoji_images_dir() -> Result<PathBuf> {
+    Ok(dir(dirs::cache_dir(), "cache")?.join("emoji"))
+}

@@ -11,6 +11,7 @@ mood --for 2h | --until 19:00 | --never   # default: 24h
 It opens a full-screen picker, prefilled with the mood and expiry given on the command line:
 
 - `↑↓`/`1-9` choose, `enter` publish, `e` edit the status
+- while editing a status, typing a leading `:shortcode` opens an emoji popup: `↑↓` choose, `tab`/`enter` insert, `esc` close
 - `m` change the mood (regenerates), `t` change the expiry (`2h`, `19:00`, `never`)
 - `r` regenerate, `R` regenerate with a one-off hint ("funnier", "no food")
 - `esc` cancels an edit or a generation, else quits; `q` quits, `ctrl-c` too while editing
@@ -41,7 +42,13 @@ Env (e.g. via fnox):
 - `MOOD_LLM_API_KEY`
 - `MOOD_SLACK_TOKEN`: a user token (`xoxp-`) with `users.profile:write` and `emoji:read`.
 
+## Emojis
+
+Standard emojis use Slack's names, from [iamcal/emoji-data](https://github.com/iamcal/emoji-data) (gemoji's differ: its `snowman_with_snow` is Slack's `snowman`). `mise run emoji-data` refreshes `data/emoji.json`; bump the `emoji-datasource-google` version in `src/emoji.rs` with it.
+
 Custom emojis are cached a day in `~/.cache/mood/emojis.json`.
+
+The preview draws the emoji under the text: custom ones from Slack (GIFs play), standard ones from emoji-data's Google images. Images are cached in `~/.cache/mood/emoji/`. The terminal's image protocol is picked by ratatui-image and logged at info level: Konsole and Zed get halfblocks.
 
 ## Logs
 

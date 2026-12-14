@@ -4,6 +4,7 @@ mod emoji;
 mod expiry;
 mod history;
 mod llm;
+mod picture;
 mod prompt;
 mod slack;
 mod status;

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -31,7 +31,8 @@ pub fn set_status(token: &str, status: &Status, expiration: i64) -> Result<()> {
 }
 
 #[tracing::instrument(name = "slack.emoji_list", skip_all)]
-pub fn emoji_list(token: &str) -> Result<BTreeSet<String>> {
+/// Custom emojis: name → image URL, or `alias:<name>`.
+pub fn emoji_list(token: &str) -> Result<BTreeMap<String, String>> {
     let res = reqwest::blocking::Client::new()
         .get(format!("{API}/emoji.list"))
         .bearer_auth(token)
@@ -41,8 +42,8 @@ pub fn emoji_list(token: &str) -> Result<BTreeSet<String>> {
     let names = body["emoji"]
         .as_object()
         .context("emoji.list: no `emoji` object")?
-        .keys()
-        .cloned()
+        .iter()
+        .filter_map(|(name, v)| Some((name.clone(), v.as_str()?.to_string())))
         .collect();
     Ok(names)
 }

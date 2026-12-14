@@ -53,7 +53,7 @@ pub fn user(req: &Request) -> String {
     }
 
     if !req.emojis.custom.is_empty() {
-        let names: Vec<&str> = req.emojis.custom.iter().map(String::as_str).collect();
+        let names: Vec<&str> = req.emojis.custom.keys().map(String::as_str).collect();
         let _ = writeln!(
             out,
             "\nCustom emojis of the workspace, usable too: {}",
@@ -114,7 +114,7 @@ pub fn user(req: &Request) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -132,7 +132,7 @@ mod tests {
 
     fn user_prompt(history: &[Entry], hint: Option<&str>) -> String {
         let emojis = Emojis {
-            custom: BTreeSet::new(),
+            custom: BTreeMap::new(),
         };
         user(&Request {
             now: &"2026-12-14T10:00:00[Europe/Paris]".parse().unwrap(),
