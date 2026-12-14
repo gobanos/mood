@@ -1,0 +1,532 @@
+//! Full-screen picker: draws the `App`, runs its commands (LLM calls in a
+//! thread, the Slack publish) and feeds the results back.
+
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use jiff::{Timestamp, ZonedDateTime};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+use tracing::{debug, info};
+
+use crate::app::{App, Command, Field, Generate, Message, Mode};
+use crate::config::Config;
+use crate::emoji::Emojis;
+use crate::expiry::Expiry;
+use crate::history::Entry;
+use crate::status::{MAX_TEXT_CHARS, Status};
+use crate::{llm, prompt, slack, telemetry};
+
+const ACCENT: Color = Color::Cyan;
+const WARN: Color = Color::Yellow;
+const ERROR: Color = Color::Red;
+const DIM: Color = Color::DarkGray;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const TICK: Duration = Duration::from_millis(80);
+
+/// What the session needs from outside the app.
+pub struct Deps<'a> {
+    pub config: Arc<Config>,
+    pub llm_key: Arc<str>,
+    pub slack_token: &'a str,
+    pub system: Arc<str>,
+    pub history: &'a [Entry],
+}
+
+pub enum Outcome {
+    Quit,
+    Published {
+        /// Into `app.items`.
+        index: usize,
+        at: ZonedDateTime,
+        expires_at: Option<Timestamp>,
+    },
+}
+
+type Generated = (u64, Result<Vec<Status>, String>);
+
+pub fn run(app: &mut App, deps: &Deps) -> Result<Outcome> {
+    // Dropped last: the logs print once the screen is back.
+    let _hold = telemetry::hold_stderr();
+    let mut terminal = ratatui::try_init()?;
+    let result = Session::new(deps).run(&mut terminal, app);
+    ratatui::restore();
+    result
+}
+
+struct Session<'d, 'a> {
+    deps: &'d Deps<'a>,
+    tx: mpsc::Sender<Generated>,
+    rx: mpsc::Receiver<Generated>,
+    calls: usize,
+    started: Instant,
+}
+
+impl<'d, 'a> Session<'d, 'a> {
+    fn new(deps: &'d Deps<'a>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            deps,
+            tx,
+            rx,
+            calls: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal, app: &mut App) -> Result<Outcome> {
+        let mut command = Some(app.start());
+        loop {
+            match command.take() {
+                Some(Command::Quit) => {
+                    info!("quit without publishing");
+                    return Ok(Outcome::Quit);
+                }
+                Some(Command::Generate(g)) => self.generate(app, g),
+                Some(Command::Publish(index)) => {
+                    app.message = Some(Message::Info("Publishing…".into()));
+                    self.draw(terminal, app)?;
+                    match self.publish(app, index) {
+                        Ok(outcome) => return Ok(outcome),
+                        Err(e) => app.on_publish_failed(format!("{e:#}")),
+                    }
+                }
+                None => {}
+            }
+            while let Ok((id, result)) = self.rx.try_recv() {
+                app.on_generated(id, result);
+            }
+            self.draw(terminal, app)?;
+            if event::poll(TICK)?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                command = app.on_key(key);
+            }
+        }
+    }
+
+    fn draw(&self, terminal: &mut DefaultTerminal, app: &App) -> Result<()> {
+        let frame = (self.started.elapsed().as_millis() / TICK.as_millis()) as usize;
+        let now = ZonedDateTime::now();
+        terminal.draw(|f| render(f, app, &now, frame))?;
+        Ok(())
+    }
+
+    /// Builds the prompt here, calls the LLM in a thread.
+    fn generate(&mut self, app: &App, g: Generate) {
+        self.calls += 1;
+        info!(n = self.calls, mood = g.mood, hint = g.hint, "generate");
+        let config = &self.deps.config;
+        let user = prompt::user(&prompt::Request {
+            now: &ZonedDateTime::now(),
+            mood: g.mood.as_deref(),
+            history: self.deps.history,
+            selected: config.history_selected,
+            unselected: config.history_unselected,
+            emojis: app.emojis(),
+            session: &app.shown,
+            hint: g.hint.as_deref(),
+        });
+        let config = Arc::clone(config);
+        let key = Arc::clone(&self.deps.llm_key);
+        let system = Arc::clone(&self.deps.system);
+        let tx = self.tx.clone();
+        let n = self.calls;
+        let span = tracing::Span::current();
+        std::thread::spawn(move || {
+            let result = span.in_scope(|| llm::suggest(&config, &key, n, &system, &user));
+            if let Ok(suggestions) = &result {
+                for s in suggestions {
+                    debug!(parent: &span, status = %s, "suggestion");
+                }
+            }
+            // The receiver is gone when the session ended meanwhile.
+            let _ = tx.send((g.id, result.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn publish(&self, app: &App, index: usize) -> Result<Outcome> {
+        let item = &app.items[index];
+        info!(
+            pick = index + 1,
+            edited = item.edited(),
+            original = %item.original,
+            published = %item.current,
+            "publish"
+        );
+        let at = ZonedDateTime::now();
+        let expires_at = app.expiry.at(&at)?;
+        let expiration = expires_at.map(Timestamp::as_second).unwrap_or(0);
+        slack::set_status(self.deps.slack_token, &item.current, expiration)?;
+        Ok(Outcome::Published {
+            index,
+            at,
+            expires_at,
+        })
+    }
+}
+
+/// `spinner` is the animation frame.
+pub fn render(f: &mut Frame, app: &App, now: &ZonedDateTime, spinner: usize) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(5),
+        Constraint::Length(2),
+    ])
+    .areas(f.area());
+    let [list, preview] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
+    render_header(f, app, now, header);
+    render_list(f, app, spinner, list);
+    render_preview(f, app, now, preview);
+    render_footer(f, app, footer);
+}
+
+fn block(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_style(Style::new().fg(DIM))
+        .title(Span::styled(format!(" {title} "), Style::new().bold()))
+}
+
+/// Puts the terminal cursor in a field, `x` cells in from its start.
+fn place_cursor(f: &mut Frame, area: Rect, x: u16, y: u16) {
+    let x = (area.x + x).min(area.right().saturating_sub(1));
+    f.set_cursor_position(Position::new(x, area.y + y));
+}
+
+/// The text of `field` when it's being edited, and the cursor's cell offset.
+fn edited<'s>(app: &'s App, field: Field) -> Option<(&'s str, u16)> {
+    let (_, input) = app.editing().filter(|(f, _)| *f == field)?;
+    let before: String = input.text().chars().take(input.pos()).collect();
+    Some((input.text(), Span::raw(before).width() as u16))
+}
+
+fn until(expiry: &Expiry, now: &ZonedDateTime) -> String {
+    match expiry.at(now) {
+        Ok(Some(t)) => t
+            .to_zoned_datetime(now.time_zone().clone())
+            .strftime("until %a %H:%M")
+            .to_string(),
+        Ok(None) => "stays until you change it".into(),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+fn render_header(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
+    let block = block("mood");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    const LABEL: u16 = 9;
+    let label = |s: &str| Span::styled(format!("{s:<9}"), Style::new().fg(DIM));
+
+    let mood = match (edited(app, Field::Mood), &app.mood) {
+        (Some((text, x)), _) => {
+            place_cursor(f, inner, LABEL + x, 0);
+            Line::from(vec![
+                label("Mood"),
+                Span::styled(text, Style::new().fg(ACCENT)),
+            ])
+        }
+        (None, Some(mood)) => Line::from(vec![label("Mood"), Span::raw(mood)]),
+        (None, None) => Line::from(vec![
+            label("Mood"),
+            Span::styled("none, guessing from history", Style::new().fg(DIM).italic()),
+        ]),
+    };
+    let expiry = match edited(app, Field::Expiry) {
+        Some((text, x)) => {
+            place_cursor(f, inner, LABEL + x, 1);
+            Line::from(vec![
+                label("Expires"),
+                Span::styled(text, Style::new().fg(ACCENT)),
+                Span::styled("   2h · 19:00 · never", Style::new().fg(DIM)),
+            ])
+        }
+        None => Line::from(vec![
+            label("Expires"),
+            Span::raw(app.expiry.to_string()),
+            Span::styled(
+                format!(" · {}", until(&app.expiry, now)),
+                Style::new().fg(DIM),
+            ),
+        ]),
+    };
+    f.render_widget(Paragraph::new(vec![mood, expiry]), inner);
+}
+
+/// The glyph of a standard emoji, or its shortcode.
+fn emoji_label(status: &Status) -> String {
+    match Emojis::glyph(&status.emoji) {
+        Some(glyph) => glyph.to_string(),
+        None => status.emoji.clone(),
+    }
+}
+
+fn render_list(f: &mut Frame, app: &App, spinner: usize, area: Rect) {
+    let title = if app.generating() {
+        format!("suggestions {}", SPINNER[spinner % SPINNER.len()])
+    } else {
+        "suggestions".into()
+    };
+    let block = block(&title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.items.is_empty() {
+        let text = if app.generating() {
+            "Thinking…"
+        } else {
+            "Nothing yet. Press r to generate."
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(text, Style::new().fg(DIM).italic())),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines = Vec::new();
+    for (i, item) in app.items.iter().enumerate() {
+        let selected = i == app.cursor;
+        let number = format!("{} {}. ", if selected { "›" } else { " " }, i + 1);
+        if selected && let Some((text, x)) = edited(app, Field::Status) {
+            place_cursor(f, inner, Span::raw(&number).width() as u16 + x, i as u16);
+            lines.push(Line::from(vec![
+                Span::styled(number, Style::new().fg(ACCENT)),
+                Span::styled(text, Style::new().fg(ACCENT)),
+            ]));
+            continue;
+        }
+        let style = if selected {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        let mut spans = vec![
+            Span::styled(number, style),
+            Span::styled(
+                format!("{} {}", emoji_label(&item.current), item.current.text),
+                style,
+            ),
+        ];
+        if item.edited() {
+            spans.push(Span::styled(" ✎", Style::new().fg(DIM)));
+        }
+        if item.current.problem(app.emojis()).is_some() {
+            spans.push(Span::styled(" ⚠", Style::new().fg(WARN)));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_preview(f: &mut Frame, app: &App, now: &ZonedDateTime, area: Rect) {
+    let block = block("preview");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(item) = app.items.get(app.cursor) else {
+        return;
+    };
+    let status = &item.current;
+    let label = |s: &str| Span::styled(format!("{s:<8}"), Style::new().fg(DIM));
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(format!("{} ", emoji_label(status))),
+            Span::styled(&status.text, Style::new().bold()),
+        ]),
+        Line::default(),
+    ];
+    let kind = if status.emoji.is_empty() {
+        Span::styled("none", Style::new().fg(DIM))
+    } else if Emojis::glyph(&status.emoji).is_some() {
+        Span::styled(format!("{} (standard)", status.emoji), Style::new())
+    } else if app.emojis().exists(&status.emoji) {
+        Span::styled(format!("{} (custom)", status.emoji), Style::new())
+    } else {
+        Span::styled(format!("{} (unknown)", status.emoji), Style::new().fg(WARN))
+    };
+    lines.push(Line::from(vec![label("Emoji"), kind]));
+    let chars = status.text.chars().count();
+    let count = Span::styled(
+        format!("{chars}/{MAX_TEXT_CHARS} chars"),
+        if chars > MAX_TEXT_CHARS {
+            Style::new().fg(WARN)
+        } else {
+            Style::new()
+        },
+    );
+    lines.push(Line::from(vec![label("Text"), count]));
+    lines.push(Line::from(vec![
+        label("Clears"),
+        Span::raw(until(&app.expiry, now)),
+    ]));
+    if item.edited() {
+        lines.push(Line::from(vec![
+            label("Was"),
+            Span::styled(item.original.to_string(), Style::new().fg(DIM)),
+        ]));
+    }
+    if let Some(problem) = status.problem(app.emojis()) {
+        lines.push(Line::default());
+        lines.push(Line::styled(format!("⚠ {problem}"), Style::new().fg(WARN)));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_footer(f: &mut Frame, app: &App, area: Rect) {
+    let [top, help] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let line = if let Some((text, x)) = edited(app, Field::Hint) {
+        const LABEL: &str = " Hint: ";
+        place_cursor(f, top, LABEL.len() as u16 + x, 0);
+        Line::from(vec![
+            Span::styled(LABEL, Style::new().fg(DIM)),
+            Span::styled(text, Style::new().fg(ACCENT)),
+        ])
+    } else {
+        match &app.message {
+            Some(Message::Error(e)) => Line::styled(format!(" {e}"), Style::new().fg(ERROR)),
+            Some(Message::Info(m)) => Line::styled(format!(" {m}"), Style::new().fg(DIM)),
+            None => Line::default(),
+        }
+    };
+    f.render_widget(Paragraph::new(line), top);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            format!(" {}", help_text(app)),
+            Style::new().fg(DIM),
+        )),
+        help,
+    );
+}
+
+fn help_text(app: &App) -> &'static str {
+    match &app.mode {
+        Mode::Edit {
+            field: Field::Mood | Field::Hint,
+            ..
+        } => "enter regenerate · esc cancel",
+        Mode::Edit { .. } => "enter save · esc cancel",
+        Mode::Pick if app.items.is_empty() && app.generating() => {
+            "m mood · t expiry · esc cancel · q quit"
+        }
+        Mode::Pick if app.items.is_empty() => "r regenerate · m mood · t expiry · q quit",
+        Mode::Pick if app.generating() => {
+            "↑↓ 1-9 choose · enter publish · e edit · m mood · t expiry · esc cancel · q quit"
+        }
+        Mode::Pick => {
+            "↑↓ 1-9 choose · enter publish · e edit · m mood · t expiry · r regenerate · R with hint · q quit"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+    use super::*;
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        let now: ZonedDateTime = "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap();
+        terminal.draw(|f| render(f, app, &now, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn emojis() -> Emojis {
+        Emojis {
+            custom: BTreeSet::from(["partyparrot".to_string()]),
+        }
+    }
+
+    fn ready(emojis: &Emojis) -> App<'_> {
+        let mut app = App::new(
+            emojis,
+            Some("tired".into()),
+            Expiry::parse("19:00").unwrap(),
+        );
+        let Command::Generate(g) = app.start() else {
+            panic!()
+        };
+        app.on_generated(
+            g.id,
+            Ok(vec![
+                Status::parse(":partyparrot: Party time"),
+                Status::parse(":nope: Broken"),
+            ]),
+        );
+        app
+    }
+
+    #[test]
+    fn shows_mood_expiry_list_and_preview() {
+        let emojis = emojis();
+        let screen = screen(&ready(&emojis));
+        assert!(screen.contains("Mood     tired"), "{screen}");
+        assert!(
+            screen.contains("Expires  19:00 · until Mon 19:00"),
+            "{screen}"
+        );
+        assert!(screen.contains("› 1. :partyparrot: Party time"), "{screen}");
+        assert!(screen.contains("2. :nope: Broken ⚠"), "{screen}");
+        assert!(screen.contains(":partyparrot: (custom)"), "{screen}");
+        assert!(screen.contains("enter publish"), "{screen}");
+    }
+
+    #[test]
+    fn shows_problems_in_the_preview() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        let screen = screen(&app);
+        assert!(screen.contains(":nope: (unknown)"), "{screen}");
+        assert!(screen.contains("⚠ unknown emoji :nope:"), "{screen}");
+    }
+
+    #[test]
+    fn shows_progress_and_errors() {
+        let emojis = emojis();
+        let mut app = App::new(&emojis, None, Expiry::Never);
+        app.start();
+        let shown = screen(&app);
+        assert!(shown.contains("suggestions ⠋"), "{shown}");
+        assert!(shown.contains("Thinking…"), "{shown}");
+        assert!(shown.contains("none, guessing from history"), "{shown}");
+        assert!(
+            shown.contains("never · stays until you change it"),
+            "{shown}"
+        );
+
+        app.on_publish_failed("invalid_auth".into());
+        assert!(screen(&app).contains("Can't publish: invalid_auth"));
+    }
+
+    #[test]
+    fn edits_in_place() {
+        let emojis = emojis();
+        let mut app = ready(&emojis);
+        app.on_key(KeyEvent::from(KeyCode::Char('R')));
+        app.on_key(KeyEvent::from(KeyCode::Char('x')));
+        let screen = screen(&app);
+        assert!(screen.contains("Hint: x"), "{screen}");
+        assert!(screen.contains("enter regenerate · esc cancel"), "{screen}");
+    }
+}

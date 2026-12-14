@@ -1,3 +1,4 @@
+mod app;
 mod config;
 mod emoji;
 mod expiry;
@@ -7,19 +8,19 @@ mod prompt;
 mod slack;
 mod status;
 mod telemetry;
-mod ui;
+mod tui;
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use jiff::{Timestamp, ZonedDateTime};
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
+use crate::app::App;
 use crate::config::{Config, Secrets};
 use crate::emoji::Emojis;
 use crate::expiry::Expiry;
 use crate::history::Entry;
-use crate::status::Status;
-use crate::ui::{Action, Picker};
 
 /// Suggests a Slack status from your mood and your past picks, then sets it.
 #[derive(Parser)]
@@ -42,7 +43,7 @@ fn main() {
     let cli = Cli::parse();
     let telemetry = telemetry::init();
     let result = tracing::info_span!("mood").in_scope(|| {
-        let result = run(cli, telemetry.verbose);
+        let result = run(cli);
         if let Err(e) = &result {
             // Printed plainly below; this one is for OTel only.
             error!(target: telemetry::EXIT_TARGET, "{e:#}");
@@ -56,7 +57,7 @@ fn main() {
     }
 }
 
-fn run(cli: Cli, verbose: bool) -> Result<()> {
+fn run(cli: Cli) -> Result<()> {
     let config = Config::load()?;
     let secrets = Secrets::from_env()?;
     let expiry = if cli.never {
@@ -81,87 +82,43 @@ fn run(cli: Cli, verbose: bool) -> Result<()> {
         "history loaded"
     );
     let emojis = Emojis::load(&secrets.slack_token, &config::emoji_cache_path()?);
-    let system = prompt::system(config.suggestions);
+    let deps = tui::Deps {
+        system: prompt::system(config.suggestions).into(),
+        config: Arc::new(config),
+        llm_key: secrets.llm_key.into(),
+        slack_token: &secrets.slack_token,
+        history: &history,
+    };
 
-    let mut shown: Vec<Status> = Vec::new();
-    let mut calls = 0;
-    loop {
-        calls += 1;
-        let now = ZonedDateTime::now();
-        let user = prompt::user(&prompt::Request {
-            now: &now,
-            mood: mood.as_deref(),
-            history: &history,
-            selected: config.history_selected,
-            unselected: config.history_unselected,
-            emojis: &emojis,
-            session: &shown,
-        });
-        eprintln!("Thinking…");
-        let suggestions = llm::suggest(&config, &secrets.llm_key, calls, &system, &user);
-        if !verbose {
-            clear_line();
-        }
-        let suggestions = suggestions?;
-        for s in &suggestions {
-            debug!(status = %s, problem = s.problem(&emojis), "suggestion");
-        }
-        shown.extend(suggestions.iter().cloned());
-
-        let mut picker = Picker::new(suggestions, &emojis);
-        match picker.run()? {
-            Action::Quit => {
-                info!("quit without publishing");
-                return Ok(());
-            }
-            Action::Regenerate => {
-                info!("regenerate");
-                continue;
-            }
-            Action::Publish(i) => {
-                let item = &picker.items[i];
-                info!(
-                    pick = i + 1,
-                    edited = item.current != item.original,
-                    original = %item.original,
-                    published = %item.current,
-                    "publish"
-                );
-                let now = ZonedDateTime::now();
-                let expires_at = expiry.at(&now)?;
-                let expiration = expires_at.map(Timestamp::as_second).unwrap_or(0);
-                slack::set_status(&secrets.slack_token, &item.current, expiration)?;
-                history::append(
-                    &history_path,
-                    &Entry {
-                        at: now.clone(),
-                        mood,
-                        shown,
-                        chosen: item.original.clone(),
-                        published: item.current.clone(),
-                        expires_at,
-                    },
-                )?;
-                let until = match expires_at {
-                    Some(t) => t
-                        .to_zoned_datetime(now.time_zone().clone())
-                        .strftime(" until %a %H:%M")
-                        .to_string(),
-                    None => String::new(),
-                };
-                println!("✅ {}{until}", item.current);
-                return Ok(());
-            }
-        }
-    }
-}
-
-/// Erases the "Thinking…" line.
-fn clear_line() {
-    use crossterm::{cursor, execute, terminal};
-    let _ = execute!(
-        std::io::stderr(),
-        cursor::MoveToPreviousLine(1),
-        terminal::Clear(terminal::ClearType::CurrentLine)
-    );
+    let mut app = App::new(&emojis, mood, expiry);
+    let tui::Outcome::Published {
+        index,
+        at,
+        expires_at,
+    } = tui::run(&mut app, &deps)?
+    else {
+        return Ok(());
+    };
+    let item = &app.items[index];
+    history::append(
+        &history_path,
+        &Entry {
+            at: at.clone(),
+            mood: app.batch_mood.clone(),
+            shown: app.shown.clone(),
+            chosen: item.original.clone(),
+            published: item.current.clone(),
+            expires_at,
+            hints: app.hints.clone(),
+        },
+    )?;
+    let until = match expires_at {
+        Some(t) => t
+            .to_zoned_datetime(at.time_zone().clone())
+            .strftime(" until %a %H:%M")
+            .to_string(),
+        None => String::new(),
+    };
+    println!("✅ {}{until}", item.current);
+    Ok(())
 }

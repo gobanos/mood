@@ -20,6 +20,9 @@ pub struct Entry {
     pub published: Status,
     /// None when the status never expires.
     pub expires_at: Option<Timestamp>,
+    /// One-off instructions given while regenerating, e.g. "funnier".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 impl Entry {
@@ -77,4 +80,17 @@ pub fn unselected(entries: &[Entry], n: usize) -> Vec<&Status> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_entries_written_before_hints() {
+        let line = r#"{"at":"2026-12-14T10:00:00+01:00[Europe/Paris]","mood":null,"shown":[],"chosen":{"emoji":":zzz:","text":"Nap"},"published":{"emoji":":zzz:","text":"Nap"},"expires_at":null}"#;
+        let entry: Entry = serde_json::from_str(line).unwrap();
+        assert!(entry.hints.is_empty());
+        assert!(!serde_json::to_string(&entry).unwrap().contains("hints"));
+    }
 }

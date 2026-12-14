@@ -15,6 +15,8 @@ pub struct Request<'a> {
     pub emojis: &'a Emojis,
     /// Suggestions already shown in this session, to avoid on regenerate.
     pub session: &'a [Status],
+    /// A one-off instruction for this batch.
+    pub hint: Option<&'a str>,
 }
 
 pub fn system(count: usize) -> String {
@@ -24,7 +26,7 @@ pub fn system(count: usize) -> String {
          Write in English, unless the person's past published statuses are mostly in another language: then use that one. \
          Moods may be in any language: they never decide the status language.\n\
          Learn the person's taste from their history. What they picked matters; how they edited it matters most, \
-         since the edit is what they really wanted. Steer away from the kind of suggestions they did not pick.\n\
+         since the edit is what they really wanted. What they asked for while regenerating tells their taste too. Steer away from the kind of suggestions they did not pick.\n\
          Return exactly {count} different suggestions as strict JSON, nothing else:\n\
          {{\"suggestions\":[{{\"emoji\":\":shortcode:\",\"text\":\"...\"}}]}}\n\
          The text has no emoji and at most {MAX_TEXT_CHARS} characters."
@@ -68,14 +70,18 @@ pub fn user(req: &Request) -> String {
                 entry.at.strftime("%a %Y-%m-%d %H:%M")
             );
             if entry.edited() {
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "suggested `{}`, edited to `{}`",
                     entry.chosen, entry.published
                 );
             } else {
-                let _ = writeln!(out, "picked `{}`", entry.published);
+                let _ = write!(out, "picked `{}`", entry.published);
             }
+            if !entry.hints.is_empty() {
+                let _ = write!(out, " | asked for: {}", entry.hints.join("; "));
+            }
+            let _ = writeln!(out);
         }
     }
 
@@ -96,5 +102,57 @@ pub fn user(req: &Request) -> String {
             let _ = writeln!(out, "- `{status}`");
         }
     }
+    if let Some(hint) = req.hint {
+        let _ = writeln!(out, "\nFor this batch: {hint}");
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn entry(hints: &[&str]) -> Entry {
+        Entry {
+            at: "2026-12-14T10:00:00[Europe/Paris]".parse().unwrap(),
+            mood: Some("tired".into()),
+            shown: vec![],
+            chosen: Status::parse(":zzz: Nap"),
+            published: Status::parse(":zzz: Nap"),
+            expires_at: None,
+            hints: hints.iter().map(|h| h.to_string()).collect(),
+        }
+    }
+
+    fn user_prompt(history: &[Entry], hint: Option<&str>) -> String {
+        let emojis = Emojis {
+            custom: BTreeSet::new(),
+        };
+        user(&Request {
+            now: &"2026-12-14T10:00:00[Europe/Paris]".parse().unwrap(),
+            mood: None,
+            history,
+            selected: 10,
+            unselected: 10,
+            emojis: &emojis,
+            session: &[],
+            hint,
+        })
+    }
+
+    #[test]
+    fn passes_the_hint_for_this_batch() {
+        assert!(user_prompt(&[], Some("funnier")).contains("For this batch: funnier"));
+        assert!(!user_prompt(&[], None).contains("For this batch"));
+    }
+
+    #[test]
+    fn shows_past_hints() {
+        let prompt = user_prompt(&[entry(&["funnier", "no food"])], None);
+        assert!(prompt.contains("picked `:zzz: Nap` | asked for: funnier; no food"));
+        let prompt = user_prompt(&[entry(&[])], None);
+        assert!(!prompt.contains("asked for"));
+    }
 }

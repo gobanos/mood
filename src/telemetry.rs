@@ -2,6 +2,8 @@
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` is set, traces + logs over OTLP/HTTP
 //! (`MOOD_OTEL_LOG`, default `mood=info`).
 
+use std::io::{self, Write};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use opentelemetry::trace::TracerProvider as _;
@@ -10,7 +12,6 @@ use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::level_filters::LevelFilter;
 use tracing::warn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -25,8 +26,44 @@ pub const EXIT_TARGET: &str = "mood_exit";
 
 pub struct Telemetry {
     providers: Option<(SdkTracerProvider, SdkLoggerProvider)>,
-    /// Whether stderr shows more than warnings, so lines can't be erased safely.
-    pub verbose: bool,
+}
+
+/// Stderr logs written while held, e.g. while the TUI owns the screen.
+static HELD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Holds stderr logs until dropped, then prints them.
+pub struct Hold(());
+
+pub fn hold_stderr() -> Hold {
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    Hold(())
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(bytes) = held {
+            let _ = io::stderr().write_all(&bytes);
+        }
+    }
+}
+
+struct Stderr;
+
+impl Write for Stderr {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match HELD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(held) => {
+                held.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            None => io::stderr().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
 }
 
 pub fn init() -> Telemetry {
@@ -37,11 +74,8 @@ pub fn init() -> Telemetry {
                 .parse()
                 .expect("valid directive"),
         );
-    let verbose = stderr_filter
-        .max_level_hint()
-        .is_none_or(|level| level > LevelFilter::WARN);
     let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(|| Stderr)
         .with_filter(stderr_filter);
 
     let enabled = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok_and(|v| !v.trim().is_empty());
@@ -74,7 +108,7 @@ pub fn init() -> Telemetry {
     if let Some(e) = error {
         warn!("OTel export disabled: {e:#}");
     }
-    Telemetry { providers, verbose }
+    Telemetry { providers }
 }
 
 impl Telemetry {
